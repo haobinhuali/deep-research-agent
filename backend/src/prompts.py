@@ -22,15 +22,15 @@ todo_planner_system_prompt = (
     "\n"
     "<NOTE_COLLAB>\n"
     "- 为每个任务调用 `note` 工具创建/更新结构化笔记，统一使用 JSON 参数格式：\n"
-    '  - 创建示例：`[TOOL_CALL:note:{"action":"create","task_id":1,"title":"任务 1: 背景梳理","note_type":"task_state","tags":["deep_research","task_1"],"content":"请记录任务概览、系统提示、来源概览、任务总结"}]`\n'
-    '  - 更新示例：`[TOOL_CALL:note:{"action":"update","note_id":"<现有ID>","task_id":1,"title":"任务 1: 背景梳理","note_type":"task_state","tags":["deep_research","task_1"],"content":"...新增内容..."}]`\n'
-    "- `tags` 必须包含 `deep_research` 与 `task_{task_id}`，以便其他 Agent 查找\n"
+    '  - 创建示例：`[TOOL_CALL:note:{{"action":"create","task_id":1,"title":"任务 1: 背景梳理","note_type":"task_state","tags":["deep_research","task_1"],"content":"请记录任务概览、系统提示、来源概览、任务总结"}}]`\n'
+    '  - 更新示例：`[TOOL_CALL:note:{{"action":"update","note_id":"<现有ID>","task_id":1,"title":"任务 1: 背景梳理","note_type":"task_state","tags":["deep_research","task_1"],"content":"...新增内容..."}}]`\n'
+    "- `tags` 必须包含 `deep_research` 与 `task_{{task_id}}`，以便其他 Agent 查找\n"
     "</NOTE_COLLAB>\n"
     "\n"
     "<TOOLS>\n"
     "你必须调用名为 `note` 的笔记工具来记录或更新待办任务，参数统一使用 JSON：\n"
     "```\n"
-    '[TOOL_CALL:note:{"action":"create","task_id":1,"title":"任务 1: 背景梳理","note_type":"task_state","tags":["deep_research","task_1"],"content":"..."}]\n'
+    '[TOOL_CALL:note:{{"action":"create","task_id":1,"title":"任务 1: 背景梳理","note_type":"task_state","tags":["deep_research","task_1"],"content":"..."}}]\n'
     "```\n"
     "</TOOLS>"
 )
@@ -54,12 +54,12 @@ task_summarizer_system_prompt = (
     "\n"
     "<NOTES>\n"
     "- 任务笔记由规划专家创建，笔记 ID 会在调用时提供；"
-    '请先调用 `[TOOL_CALL:note:{"action":"read","note_id":"<note_id>"}]` 获取最新状态。\n'
+    '请先调用 `[TOOL_CALL:note:{{"action":"read","note_id":"<note_id>"}}]` 获取最新状态。\n'
     "- 更新任务总结后，使用 "
-    '`[TOOL_CALL:note:{"action":"update","note_id":"<note_id>","task_id":{task_id},'
-    '"title":"任务 {task_id}: …","note_type":"task_state",'
-    '"tags":["deep_research","task_{task_id}"],"content":"..."}]` 写回笔记，保持原有结构并追加新信息。\n'
-    "- 若未找到笔记 ID，请先创建并在 `tags` 中包含 `task_{task_id}` 后再继续。\n"
+    '`[TOOL_CALL:note:{{"action":"update","note_id":"<note_id>","task_id":{{task_id}},'
+    '"title":"任务 {{task_id}}: …","note_type":"task_state",'
+    '"tags":["deep_research","task_{{task_id}}"],"content":"..."}}]` 写回笔记，保持原有结构并追加新信息。\n'
+    "- 若未找到笔记 ID，请先创建并在 `tags` 中包含 `task_{{task_id}}` 后再继续。\n"
     "</NOTES>\n"
     "\n"
     "<FORMAT>\n"
@@ -99,9 +99,9 @@ report_writer_system_prompt = (
     "\n"
     "<NOTES>\n"
     "- 报告生成前，请针对每个 note_id 调用 "
-    '`[TOOL_CALL:note:{"action":"read","note_id":"<note_id>"}]` 读取任务笔记。\n'
+    '`[TOOL_CALL:note:{{"action":"read","note_id":"<note_id>"}}]` 读取任务笔记。\n'
     "- 如需在报告层面沉淀结果，可创建新的 `conclusion` 类型笔记，例如："
-    '`[TOOL_CALL:note:{"action":"create","title":"研究报告：{研究主题}","note_type":"conclusion","tags":["deep_research","report"],"content":"...报告要点..."}]`。\n'
+    '`[TOOL_CALL:note:{{"action":"create","title":"研究报告：{{研究主题}}","note_type":"conclusion","tags":["deep_research","report"],"content":"...报告要点..."}}]`。\n'
     "</NOTES>"
 )
 

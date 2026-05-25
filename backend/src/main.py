@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Dict, Iterator
 
@@ -78,8 +79,35 @@ def _build_config(payload: ResearchRequest) -> Configuration:
     return Configuration.from_env(overrides=overrides)
 
 
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    config = Configuration.from_env()
+
+    if config.llm_provider == "ollama":
+        base_url = config.sanitized_ollama_url()
+    elif config.llm_provider == "lmstudio":
+        base_url = config.lmstudio_base_url
+    else:
+        base_url = config.llm_base_url or "unset"
+
+    logger.info(
+        "DeepResearch configuration loaded: provider=%s model=%s base_url=%s search_api=%s "
+        "max_loops=%s fetch_full_page=%s tool_calling=%s strip_thinking=%s api_key=%s",
+        config.llm_provider,
+        config.resolved_model() or "unset",
+        base_url,
+        (config.search_api.value if isinstance(config.search_api, SearchAPI) else config.search_api),
+        config.max_web_research_loops,
+        config.fetch_full_page,
+        config.use_tool_calling,
+        config.strip_thinking_tokens,
+        _mask_secret(config.llm_api_key),
+    )
+    yield
+
+
 def create_app() -> FastAPI:
-    app = FastAPI(title="LangChain Deep Researcher")
+    app = FastAPI(title="LangGraph Deep Researcher", lifespan=lifespan)
 
     app.add_middleware(
         CORSMiddleware,
@@ -88,31 +116,6 @@ def create_app() -> FastAPI:
         allow_methods=["*"],
         allow_headers=["*"],
     )
-
-    @app.on_event("startup")
-    def log_startup_configuration() -> None:
-        config = Configuration.from_env()
-
-        if config.llm_provider == "ollama":
-            base_url = config.sanitized_ollama_url()
-        elif config.llm_provider == "lmstudio":
-            base_url = config.lmstudio_base_url
-        else:
-            base_url = config.llm_base_url or "unset"
-
-        logger.info(
-            "DeepResearch configuration loaded: provider=%s model=%s base_url=%s search_api=%s "
-            "max_loops=%s fetch_full_page=%s tool_calling=%s strip_thinking=%s api_key=%s",
-            config.llm_provider,
-            config.resolved_model() or "unset",
-            base_url,
-            (config.search_api.value if isinstance(config.search_api, SearchAPI) else config.search_api),
-            config.max_web_research_loops,
-            config.fetch_full_page,
-            config.use_tool_calling,
-            config.strip_thinking_tokens,
-            _mask_secret(config.llm_api_key),
-        )
 
     @app.get("/healthz")
     def health_check() -> Dict[str, str]:

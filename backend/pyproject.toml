@@ -1,7 +1,7 @@
 [project]
-name = "helloagents-deep-researcher"
+name = "deep-research-agent"
 version = "0.0.1"
-description = "Fully local web research and summarization assistant powered by HelloAgents."
+description = "Fully local web research and summarization assistant powered by LangGraph."
 authors = [
     { name = "Lance Martin" }
 ]
@@ -22,6 +22,7 @@ dependencies = [
     "uvicorn[standard]>=0.32.0",
     "ddgs>=9.6.1",
     "loguru>=0.7.3",
+    "langgraph>=0.4.0",
     "beautifulsoup4>=4.12.0",
 ]
 

@@ -2,440 +2,346 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
-from queue import Empty, Queue
-from threading import Lock, Thread
-from typing import Any, Callable, Iterator
+from typing import Any, Iterator
 
-from langchain_core.language_models.chat_models import BaseChatModel
+from langchain_core.runnables import RunnableConfig
+from langgraph.graph import END, START, StateGraph
+from langgraph.types import Send
 
 from config import Configuration
-from models import SummaryState, SummaryStateOutput, TodoItem
+from models import ResearchState, SummaryStateOutput, TodoItem
 from services.notes import NoteManager
 from services.planner import PlanningService
 from services.reporter import ReportingService
 from services.search import dispatch_search, prepare_research_context
 from services.summarizer import SummarizationService
-from services.tool_events import ToolCallTracker
 
 logger = logging.getLogger(__name__)
 
+_CONFIG_KEY = "research_config"
 
-class DeepResearchAgent:
-    """Coordinator orchestrating TODO-based research workflow using LangChain."""
 
-    def __init__(self, config: Configuration | None = None) -> None:
-        self.config = config or Configuration.from_env()
-        self.llm: BaseChatModel = self.config.create_llm(temperature=0.0)
+def _get_config(runnable_config: RunnableConfig) -> Configuration:
+    cfg = runnable_config.get("configurable", {}).get(_CONFIG_KEY)
+    if cfg is None:
+        return Configuration.from_env()
+    return cfg
 
-        self._note_manager: NoteManager | None = None
-        if self.config.enable_notes:
-            self._note_manager = NoteManager(self.config.notes_workspace)
 
-        self._tool_tracker = ToolCallTracker(
-            self.config.notes_workspace if self.config.enable_notes else None
-        )
-        self._tool_event_sink_enabled = False
-        self._state_lock = Lock()
+def plan_node(state: ResearchState, config: RunnableConfig) -> dict[str, Any]:
+    cfg = _get_config(config)
+    llm = cfg.create_llm(temperature=0.0)
+    planner = PlanningService(llm, cfg)
 
-        self.planner = PlanningService(self.llm, self.config)
-        self.summarizer = SummarizationService(self.llm, self.config)
-        self.reporting = ReportingService(self.llm, self.config)
-        self._last_search_notices: list[str] = []
+    temp_state = _make_legacy_state(state)
+    todo_items = planner.plan_todo_list(temp_state)
 
-    def run(self, topic: str) -> SummaryStateOutput:
-        state = SummaryState(research_topic=topic)
-        state.todo_items = self.planner.plan_todo_list(state)
-        self._drain_tool_events(state)
+    if not todo_items:
+        todo_items = [planner.create_fallback_task(temp_state)]
 
-        if not state.todo_items:
-            logger.info("No TODO items generated; falling back to single task")
-            state.todo_items = [self.planner.create_fallback_task(state)]
+    for task in todo_items:
+        task.stream_token = f"task_{task.id}"
 
-        for task in state.todo_items:
-            self._execute_task(state, task, emit_stream=False)
-
-        report = self.reporting.generate_report(state)
-        self._drain_tool_events(state)
-        state.structured_report = report
-        state.running_summary = report
-        self._persist_final_report(state, report)
-
-        return SummaryStateOutput(
-            running_summary=report,
-            report_markdown=report,
-            todo_items=state.todo_items,
-        )
-
-    def run_stream(self, topic: str) -> Iterator[dict[str, Any]]:
-        state = SummaryState(research_topic=topic)
-        logger.debug("Starting streaming research: topic=%s", topic)
-        yield {"type": "status", "message": "初始化研究流程"}
-
-        state.todo_items = self.planner.plan_todo_list(state)
-        for event in self._drain_tool_events(state, step=0):
-            yield event
-        if not state.todo_items:
-            state.todo_items = [self.planner.create_fallback_task(state)]
-
-        channel_map: dict[int, dict[str, Any]] = {}
-        for index, task in enumerate(state.todo_items, start=1):
-            token = f"task_{task.id}"
-            task.stream_token = token
-            channel_map[task.id] = {"step": index, "token": token}
-
-        yield {
+    events: list[dict[str, Any]] = [
+        {"type": "status", "message": "初始化研究流程"},
+        {
             "type": "todo_list",
-            "tasks": [self._serialize_task(t) for t in state.todo_items],
+            "tasks": [_serialize_task(t) for t in todo_items],
             "step": 0,
-        }
+        },
+    ]
 
-        event_queue: Queue[dict[str, Any]] = Queue()
+    return {
+        "todo_items": todo_items,
+        "stream_events": events,
+    }
 
-        def enqueue(
-            event: dict[str, Any],
-            *,
-            task: TodoItem | None = None,
-            step_override: int | None = None,
-        ) -> None:
-            payload = dict(event)
-            target_task_id = payload.get("task_id")
-            if task is not None:
-                target_task_id = task.id
-                payload["task_id"] = task.id
 
-            channel = channel_map.get(target_task_id) if target_task_id is not None else None
-            if channel:
-                payload.setdefault("step", channel["step"])
-                payload["stream_token"] = channel["token"]
-            if step_override is not None:
-                payload["step"] = step_override
-            event_queue.put(payload)
+def route_tasks(state: ResearchState) -> list[Send]:
+    sends: list[Send] = []
+    for task in state.todo_items:
+        if task.status in ("completed", "skipped"):
+            continue
+        sends.append(Send("execute_task", {"task_id": task.id}))
+    return sends
 
-        def tool_event_sink(event: dict[str, Any]) -> None:
-            enqueue(event)
 
-        self._set_tool_event_sink(tool_event_sink)
+def execute_task_node(
+    state: ResearchState,
+    config: RunnableConfig,
+    task_id: int,
+) -> dict[str, Any]:
+    cfg = _get_config(config)
+    task = _find_task(state, task_id)
+    if task is None:
+        return {"stream_events": []}
 
-        threads: list[Thread] = []
+    task.status = "in_progress"
 
-        def worker(task: TodoItem, step: int) -> None:
-            try:
-                enqueue(
-                    {
-                        "type": "task_status",
-                        "task_id": task.id,
-                        "status": "in_progress",
-                        "title": task.title,
-                        "intent": task.intent,
-                        "note_id": task.note_id,
-                        "note_path": task.note_path,
-                    },
-                    task=task,
-                )
+    events: list[dict[str, Any]] = []
+    step = task.id
 
-                for event in self._execute_task(state, task, emit_stream=True, step=step):
-                    enqueue(event, task=task)
-            except Exception as exc:
-                logger.exception("Task execution failed", exc_info=exc)
-                enqueue(
-                    {
-                        "type": "task_status",
-                        "task_id": task.id,
-                        "status": "failed",
-                        "detail": str(exc),
-                        "title": task.title,
-                        "intent": task.intent,
-                        "note_id": task.note_id,
-                        "note_path": task.note_path,
-                    },
-                    task=task,
-                )
-            finally:
-                enqueue({"type": "__task_done__", "task_id": task.id})
+    events.append({
+        "type": "task_status",
+        "task_id": task.id,
+        "status": "in_progress",
+        "title": task.title,
+        "intent": task.intent,
+        "note_id": task.note_id,
+        "note_path": task.note_path,
+        "step": step,
+    })
 
-        for task in state.todo_items:
-            step = channel_map.get(task.id, {}).get("step", 0)
-            thread = Thread(target=worker, args=(task, step), daemon=True)
-            threads.append(thread)
-            thread.start()
+    search_result, notices, answer_text, backend = dispatch_search(
+        task.query,
+        cfg,
+        state.research_loop_count,
+    )
+    task.notices = notices
+    task.backend = backend
 
-        active_workers = len(state.todo_items)
-        finished_workers = 0
-
-        try:
-            while finished_workers < active_workers:
-                event = event_queue.get()
-                if event.get("type") == "__task_done__":
-                    finished_workers += 1
-                    continue
-                yield event
-
-            while True:
-                try:
-                    event = event_queue.get_nowait()
-                except Empty:
-                    break
-                if event.get("type") != "__task_done__":
-                    yield event
-        finally:
-            self._set_tool_event_sink(None)
-            for thread in threads:
-                thread.join()
-
-        report = self.reporting.generate_report(state)
-        final_step = len(state.todo_items) + 1
-        for event in self._drain_tool_events(state, step=final_step):
-            yield event
-        state.structured_report = report
-        state.running_summary = report
-
-        note_event = self._persist_final_report(state, report)
-        if note_event:
-            yield note_event
-
-        yield {
-            "type": "final_report",
-            "report": report,
-            "note_id": state.report_note_id,
-            "note_path": state.report_note_path,
-        }
-        yield {"type": "done"}
-
-    def _execute_task(
-        self,
-        state: SummaryState,
-        task: TodoItem,
-        *,
-        emit_stream: bool,
-        step: int | None = None,
-    ) -> Iterator[dict[str, Any]]:
-        task.status = "in_progress"
-
-        search_result, notices, answer_text, backend = dispatch_search(
-            task.query,
-            self.config,
-            state.research_loop_count,
-        )
-        self._last_search_notices = notices
-        task.notices = notices
-
-        if emit_stream:
-            for event in self._drain_tool_events(state, step=step):
-                yield event
-        else:
-            self._drain_tool_events(state)
-
-        if notices and emit_stream:
-            for notice in notices:
-                if notice:
-                    yield {
-                        "type": "status",
-                        "message": notice,
-                        "task_id": task.id,
-                        "step": step,
-                    }
-
-        if not search_result or not search_result.get("results"):
-            task.status = "skipped"
-            if emit_stream:
-                for event in self._drain_tool_events(state, step=step):
-                    yield event
-                yield {
-                    "type": "task_status",
-                    "task_id": task.id,
-                    "status": "skipped",
-                    "title": task.title,
-                    "intent": task.intent,
-                    "note_id": task.note_id,
-                    "note_path": task.note_path,
-                    "step": step,
-                }
-            else:
-                self._drain_tool_events(state)
-            return
-        else:
-            if not emit_stream:
-                self._drain_tool_events(state)
-
-        sources_summary, context = prepare_research_context(
-            search_result,
-            answer_text,
-            self.config,
-        )
-
-        task.sources_summary = sources_summary
-
-        with self._state_lock:
-            state.web_research_results.append(context)
-            state.sources_gathered.append(sources_summary)
-            state.research_loop_count += 1
-
-        summary_text: str | None = None
-
-        if emit_stream:
-            for event in self._drain_tool_events(state, step=step):
-                yield event
-            yield {
-                "type": "sources",
+    for notice in notices:
+        if notice:
+            events.append({
+                "type": "status",
+                "message": notice,
                 "task_id": task.id,
-                "latest_sources": sources_summary,
-                "raw_context": context,
                 "step": step,
-                "backend": backend,
-                "note_id": task.note_id,
-                "note_path": task.note_path,
-            }
+            })
 
-            summary_stream, summary_getter = self.summarizer.stream_task_summary(state, task, context)
-            try:
-                for event in self._drain_tool_events(state, step=step):
-                    yield event
-                for chunk in summary_stream:
-                    if chunk:
-                        yield {
-                            "type": "task_summary_chunk",
-                            "task_id": task.id,
-                            "content": chunk,
-                            "note_id": task.note_id,
-                            "step": step,
-                        }
-                    for event in self._drain_tool_events(state, step=step):
-                        yield event
-            finally:
-                summary_text = summary_getter()
-        else:
-            summary_text = self.summarizer.summarize_task(state, task, context)
-            self._drain_tool_events(state)
-
-        task.summary = summary_text.strip() if summary_text else "暂无可用信息"
-        task.status = "completed"
-
-        if emit_stream:
-            for event in self._drain_tool_events(state, step=step):
-                yield event
-            yield {
-                "type": "task_status",
-                "task_id": task.id,
-                "status": "completed",
-                "summary": task.summary,
-                "sources_summary": task.sources_summary,
-                "note_id": task.note_id,
-                "note_path": task.note_path,
-                "step": step,
-            }
-        else:
-            self._drain_tool_events(state)
-
-    def _drain_tool_events(
-        self,
-        state: SummaryState,
-        *,
-        step: int | None = None,
-    ) -> list[dict[str, Any]]:
-        events = self._tool_tracker.drain(state, step=step)
-        if self._tool_event_sink_enabled:
-            return []
-        return events
-
-    @property
-    def _tool_call_events(self) -> list[dict[str, Any]]:
-        return self._tool_tracker.as_dicts()
-
-    def _set_tool_event_sink(self, sink: Callable[[dict[str, Any]], None] | None) -> None:
-        self._tool_event_sink_enabled = sink is not None
-        self._tool_tracker.set_event_sink(sink)
-
-    def _serialize_task(self, task: TodoItem) -> dict[str, Any]:
-        return {
-            "id": task.id,
+    if not search_result or not search_result.get("results"):
+        task.status = "skipped"
+        events.append({
+            "type": "task_status",
+            "task_id": task.id,
+            "status": "skipped",
             "title": task.title,
             "intent": task.intent,
-            "query": task.query,
-            "status": task.status,
-            "summary": task.summary,
-            "sources_summary": task.sources_summary,
             "note_id": task.note_id,
             "note_path": task.note_path,
-            "stream_token": task.stream_token,
-        }
+            "step": step,
+        })
+        return {"stream_events": events}
 
-    def _persist_final_report(self, state: SummaryState, report: str) -> dict[str, Any] | None:
-        if not self._note_manager or not report or not report.strip():
-            return None
+    sources_summary, context = prepare_research_context(
+        search_result, answer_text, cfg,
+    )
+    task.sources_summary = sources_summary
+    task.search_result = search_result
+    task.context = context
 
-        note_title = f"研究报告：{state.research_topic}".strip() or "研究报告"
-        tags = ["deep_research", "report"]
-        content = report.strip()
+    events.append({
+        "type": "sources",
+        "task_id": task.id,
+        "latest_sources": sources_summary,
+        "raw_context": context,
+        "step": step,
+        "backend": backend,
+        "note_id": task.note_id,
+        "note_path": task.note_path,
+    })
 
-        note_id = self._find_existing_report_note_id(state)
+    llm = cfg.create_llm(temperature=0.0)
+    summarizer = SummarizationService(llm, cfg)
+    temp_state = _make_legacy_state(state)
+    summary_text = summarizer.summarize_task(temp_state, task, context)
 
-        if note_id:
-            result = self._note_manager.update_note(
-                note_id=note_id,
-                title=note_title,
-                note_type="conclusion",
-                tags=tags,
-                content=content,
-            )
-            if result.get("status") == "error":
-                note_id = None
+    task.summary = summary_text.strip() if summary_text else "暂无可用信息"
+    task.status = "completed"
 
-        if not note_id:
-            result = self._note_manager.create_note(
-                title=note_title,
-                note_type="conclusion",
-                tags=tags,
-                content=content,
-            )
-            note_id = result.get("note_id")
+    events.append({
+        "type": "task_status",
+        "task_id": task.id,
+        "status": "completed",
+        "summary": task.summary,
+        "sources_summary": task.sources_summary,
+        "note_id": task.note_id,
+        "note_path": task.note_path,
+        "step": step,
+    })
 
-        if not note_id:
-            return None
+    return {
+        "web_research_results": [context],
+        "sources_gathered": [sources_summary],
+        "research_loop_count": state.research_loop_count + 1,
+        "stream_events": events,
+    }
 
-        state.report_note_id = note_id
-        if self.config.notes_workspace:
-            note_path = Path(self.config.notes_workspace) / f"{note_id}.md"
-            state.report_note_path = str(note_path)
-        else:
-            note_path = None
 
-        payload = {
-            "type": "report_note",
-            "note_id": note_id,
-            "title": note_title,
-            "content": content,
-        }
-        if note_path:
-            payload["note_path"] = str(note_path)
+def report_node(state: ResearchState, config: RunnableConfig) -> dict[str, Any]:
+    cfg = _get_config(config)
+    llm = cfg.create_llm(temperature=0.0)
+    reporting = ReportingService(llm, cfg)
 
-        return payload
+    temp_state = _make_legacy_state(state)
+    report = reporting.generate_report(temp_state)
 
-    def _find_existing_report_note_id(self, state: SummaryState) -> str | None:
-        if state.report_note_id:
-            return state.report_note_id
+    events: list[dict[str, Any]] = []
 
-        for event in reversed(self._tool_tracker.as_dicts()):
-            if event.get("tool") not in ("note_create", "note_update"):
-                continue
+    note_event = _persist_final_report(state, cfg, report)
+    if note_event:
+        events.append(note_event)
 
-            parameters = event.get("parsed_parameters") or {}
-            if not isinstance(parameters, dict):
-                continue
+    events.append({
+        "type": "final_report",
+        "report": report,
+        "note_id": temp_state.report_note_id,
+        "note_path": temp_state.report_note_path,
+    })
+    events.append({"type": "done"})
 
-            note_type = parameters.get("note_type")
-            if note_type != "conclusion":
-                title = parameters.get("title")
-                if not (isinstance(title, str) and title.startswith("研究报告")):
-                    continue
+    return {
+        "structured_report": report,
+        "running_summary": report,
+        "stream_events": events,
+    }
 
-            note_id = parameters.get("note_id")
-            if not note_id:
-                note_id = self._tool_tracker._extract_note_id(event.get("result", ""))
 
-            if note_id:
-                return note_id
+def build_graph() -> StateGraph:
+    graph = StateGraph(ResearchState)
 
+    graph.add_node("plan", plan_node)
+    graph.add_node("execute_task", execute_task_node)
+    graph.add_node("report", report_node)
+
+    graph.add_edge(START, "plan")
+    graph.add_conditional_edges("plan", route_tasks, ["execute_task"])
+    graph.add_edge("execute_task", "report")
+    graph.add_edge("report", END)
+
+    return graph
+
+
+class DeepResearchAgent:
+    def __init__(self, config: Configuration | None = None) -> None:
+        self.config = config or Configuration.from_env()
+        self._graph = build_graph().compile()
+
+    def _runnable_config(self) -> RunnableConfig:
+        return {"configurable": {_CONFIG_KEY: self.config}}
+
+    def run(self, topic: str) -> SummaryStateOutput:
+        result = self._graph.invoke(
+            {"research_topic": topic},
+            config=self._runnable_config(),
+        )
+        return _to_output(result)
+
+    def run_stream(self, topic: str) -> Iterator[dict[str, Any]]:
+        for event in self._graph.stream(
+            {"research_topic": topic},
+            config=self._runnable_config(),
+        ):
+            for node_name, node_state in event.items():
+                stream_events = node_state.get("stream_events", [])
+                for evt in stream_events:
+                    yield evt
+
+    @property
+    def graph(self):
+        return self._graph
+
+
+def _find_task(state: ResearchState, task_id: int) -> TodoItem | None:
+    for task in state.todo_items:
+        if task.id == task_id:
+            return task
+    return None
+
+
+def _serialize_task(task: TodoItem) -> dict[str, Any]:
+    return {
+        "id": task.id,
+        "title": task.title,
+        "intent": task.intent,
+        "query": task.query,
+        "status": task.status,
+        "summary": task.summary,
+        "sources_summary": task.sources_summary,
+        "note_id": task.note_id,
+        "note_path": task.note_path,
+        "stream_token": task.stream_token,
+    }
+
+
+def _make_legacy_state(state: ResearchState):
+    from models import SummaryState
+    return SummaryState(
+        research_topic=state.research_topic,
+        web_research_results=list(state.web_research_results),
+        sources_gathered=list(state.sources_gathered),
+        research_loop_count=state.research_loop_count,
+        running_summary=state.running_summary,
+        todo_items=list(state.todo_items),
+        structured_report=state.structured_report,
+        report_note_id=state.report_note_id,
+        report_note_path=state.report_note_path,
+    )
+
+
+def _persist_final_report(
+    state: ResearchState,
+    config: Configuration,
+    report: str,
+) -> dict[str, Any] | None:
+    if not config.enable_notes or not report or not report.strip():
         return None
+
+    note_manager = NoteManager(config.notes_workspace)
+    note_title = f"研究报告：{state.research_topic}".strip() or "研究报告"
+    tags = ["deep_research", "report"]
+    content = report.strip()
+
+    note_id = None
+    for task in state.todo_items:
+        if task.note_id:
+            result = note_manager.update_note(
+                note_id=task.note_id,
+                title=note_title,
+                note_type="conclusion",
+                tags=tags,
+                content=content,
+            )
+            if result.get("status") != "error":
+                note_id = task.note_id
+                break
+
+    if not note_id:
+        result = note_manager.create_note(
+            title=note_title,
+            note_type="conclusion",
+            tags=tags,
+            content=content,
+        )
+        note_id = result.get("note_id")
+
+    if not note_id:
+        return None
+
+    note_path = None
+    if config.notes_workspace:
+        note_path = str(Path(config.notes_workspace) / f"{note_id}.md")
+
+    payload: dict[str, Any] = {
+        "type": "report_note",
+        "note_id": note_id,
+        "title": note_title,
+        "content": content,
+    }
+    if note_path:
+        payload["note_path"] = note_path
+
+    return payload
+
+
+def _to_output(result: dict[str, Any]) -> SummaryStateOutput:
+    todo_items = result.get("todo_items", [])
+    report = result.get("structured_report") or result.get("running_summary") or ""
+    return SummaryStateOutput(
+        running_summary=report,
+        report_markdown=report,
+        todo_items=todo_items,
+    )
 
 
 def run_deep_research(topic: str, config: Configuration | None = None) -> SummaryStateOutput:
